@@ -96,6 +96,14 @@ stream = rete.Eventstream(df, schema={
 
 `path_cols`, `segment_cols` and `custom_cols` must be Python lists of column-name strings (`path_cols` non-empty; `custom_cols` may also be `None`). A bare string such as `"path_cols": "user_id"`, a tuple or a list with a non-string entry raises `SchemaConfigError` naming the key, the expected type and the value it got — nothing is converted implicitly. The same applies to columns inferred into `custom_cols`: a DataFrame with non-string column labels (an integer column left by a pivot, say) is rejected at construction; rename them with `df.columns = df.columns.astype(str)` or declare `custom_cols` explicitly.
 
+Each column name must be a non-empty string without NUL characters. This applies to
+`event_col`, `timestamp_col`, the technical roles `event_type`, `index`, `subindex`,
+and every list entry. Spaces and original spelling are preserved. Give each role
+its own column, including when you supply your own event positions. DuckDB treats
+ASCII letters case-insensitively, so `step` and `STEP` conflict. A conflict raises
+`SchemaConfigError` naming both declarations. Columns already covered by the
+schema are kept automatically. Leave them out of `custom_cols`.
+
 ## Event order
 
 Every tool reads the events of a path in one order, kept in two technical

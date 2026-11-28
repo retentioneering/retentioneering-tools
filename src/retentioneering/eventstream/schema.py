@@ -1,9 +1,14 @@
 import warnings
 from dataclasses import dataclass, field, fields
 from difflib import get_close_matches
+from string import ascii_lowercase, ascii_uppercase
 from typing import List
 
 from retentioneering.exceptions import SchemaConfigError, _short_repr
+
+# DuckDB folds ASCII letters even in quoted identifiers. Unicode casefolding
+# would also reject distinct, usable names such as "Ä" and "ä".
+_SQL_IDENTIFIER_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
 @dataclass
@@ -13,6 +18,8 @@ class EventstreamSchema:
     Column collections must be lists of strings. ``path_cols`` must be non-empty;
     ``segment_cols`` may be empty. ``custom_cols=None`` infers extra columns,
     while an explicit list (including ``[]``) declares which ones to keep.
+    Each role needs its own non-empty column name. Names are unique under
+    DuckDB's ASCII case-insensitive identifier comparison.
     """
 
     path_cols: List[str] = field(default_factory=lambda: ["user_id"])
@@ -25,31 +32,31 @@ class EventstreamSchema:
     custom_cols: List[str] | None = None
 
     def __post_init__(self) -> None:
-        _check_column_list(
-            "path_cols", self.path_cols, allow_empty=False, allow_none=False
-        )
-        _check_column_list(
-            "segment_cols", self.segment_cols, allow_empty=True, allow_none=False
-        )
-        _check_column_list(
-            "custom_cols", self.custom_cols, allow_empty=True, allow_none=True
-        )
-        if not self.event_col:
-            raise ValueError("EventstreamSchema: event_col must not be empty")
-        all_cols = (
-            self.path_cols
-            + [self.event_col]
-            + self.segment_cols
-            + (self.custom_cols or [])
-        )
-        seen: set[str] = set()
-        dups: set[str] = set()
-        for c in all_cols:
-            (dups if c in seen else seen).add(c)
-        if dups:
-            raise ValueError(
-                f"EventstreamSchema: duplicate column names: {sorted(dups)}"
-            )
+        seen: dict[str, tuple[str, str]] = {}
+        for role in fields(EventstreamSchema):
+            key = role.name
+            value = getattr(self, key)
+            is_list = key in ("path_cols", "segment_cols", "custom_cols")
+            if is_list:
+                _check_column_list(
+                    key,
+                    value,
+                    allow_empty=key != "path_cols",
+                    allow_none=key == "custom_cols",
+                )
+            names = (value or []) if is_list else [value]
+            for i, name in enumerate(names):
+                location = f"'{key}' item {i}" if is_list else f"'{key}'"
+                _check_column_name(location, name)
+                identifier = name.translate(_SQL_IDENTIFIER_CASE)
+                if identifier in seen:
+                    previous, owner = seen[identifier]
+                    raise SchemaConfigError(
+                        f"Column {_short_repr(name)} in {location} conflicts with "
+                        f"{_short_repr(previous)} in {owner}. Each role needs a distinct "
+                        "column name (ASCII case-insensitive)."
+                    )
+                seen[identifier] = (name, location)
 
     @property
     def path_col(self):
@@ -122,12 +129,17 @@ class EventstreamSchema:
                 f"one event column. Declare it as event_col='{value[0]}' and the "
                 f"rest as custom_cols={list(value[1:])!r}."
             )
-        if "event_col" in schema_dict and schema_dict["event_col"] != value[0]:
-            raise SchemaConfigError(
-                f"Schema got both event_col={schema_dict['event_col']!r} and the "
-                f"deprecated event_cols={list(value)!r}, naming different columns. "
-                f"Keep event_col."
-            )
+        _check_column_name("'event_cols' item 0", value[0])
+        if "event_col" in schema_dict:
+            # Both spellings name one role. Validate before comparing, since
+            # e.g. a pandas Index does not have a scalar truth value.
+            _check_column_name("'event_col'", schema_dict["event_col"])
+            if schema_dict["event_col"] != value[0]:
+                raise SchemaConfigError(
+                    f"Schema got both event_col={schema_dict['event_col']!r} and the "
+                    f"deprecated event_cols={list(value)!r}, naming different columns. "
+                    f"Keep event_col."
+                )
         warnings.warn(
             f"Schema key 'event_cols' is deprecated — use event_col='{value[0]}'.",
             FutureWarning,
@@ -186,9 +198,15 @@ def _check_column_list(
             # One bare column name (no commas, no padding): offer the list form.
             hint = f" Did you mean {key}=[{value!r}]?" if "," not in value else ""
         raise SchemaConfigError.invalid_parameter(key, expected, value, hint=hint)
-    for i, column in enumerate(value):
-        if not isinstance(column, str):
-            raise SchemaConfigError(
-                f"Schema key '{key}' item {i} must be a string column name; "
-                f"got {type(column).__name__} {_short_repr(column)}."
-            )
+
+
+def _check_column_name(location: str, name: object) -> None:
+    if not isinstance(name, str):
+        expected = "a string column name"
+    elif not name or "\x00" in name:
+        expected = "a non-empty column name without NUL characters"
+    else:
+        return
+    raise SchemaConfigError(
+        f"Schema key {location} must be {expected}; got {type(name).__name__} {_short_repr(name)}."
+    )

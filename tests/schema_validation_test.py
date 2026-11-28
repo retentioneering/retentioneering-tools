@@ -1,15 +1,4 @@
-"""Type validation of the list-valued schema keys (#231).
-
-``path_cols``, ``segment_cols`` and ``custom_cols`` accept only a Python list of
-strings (``custom_cols`` also ``None``). Anything else must fail with a
-``SchemaConfigError`` that names the key, the expected type and the value.
-
-All three keys go through one helper, so the invalid-value matrix is exercised
-once, on ``EventstreamSchema(...)``; the other construction paths
-(``from_dict``, ``Eventstream(df, schema)``, ``from_recipe``,
-``preprocess=False``, the deprecated ``event_cols`` key) each get one test
-showing that the same error reaches the caller.
-"""
+"""Public schema validation and regression tests for Eventstream construction."""
 
 import warnings
 
@@ -236,3 +225,118 @@ def test_non_string_frame_labels_are_rejected_at_construction():
     assert Eventstream(df).schema.custom_cols == ["session_id", "plan", "revenue", "7"]
     df[7] = 0
     assert Eventstream(df, {"custom_cols": []}).schema.custom_cols == []
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("event_col", ["event"]),
+        ("timestamp_col", None),
+        ("event_type", {"raw": 1}),
+        ("index", 0),
+        ("subindex", pd.Index(["rank"])),
+        ("event_col", ""),
+        ("index", "a\0b"),
+        ("segment_cols", [""]),
+        ("custom_cols", ["a\0b"]),
+    ],
+)
+def test_invalid_column_name(key, value):
+    with pytest.raises(SchemaConfigError) as exc:
+        EventstreamSchema(**{key: value})
+    assert exc.value.error_code == "SCHEMA_CONFIG_ERROR"
+    assert key in str(exc.value)
+    assert "column name" in str(exc.value)
+    item = value[0] if key in ("segment_cols", "custom_cols") else value
+    assert repr(item) in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "config, name, first, second",
+    [
+        ({"timestamp_col": "event"}, "event", "event_col", "timestamp_col"),
+        ({"index": "user_id"}, "user_id", "path_cols", "index"),
+        ({"subindex": "index"}, "index", "index", "subindex"),
+        ({"event_type": "event"}, "event", "event_col", "event_type"),
+        ({"segment_cols": ["event_type"]}, "event_type", "event_type", "segment_cols"),
+        ({"custom_cols": ["timestamp"]}, "timestamp", "timestamp_col", "custom_cols"),
+        ({"index": "PLAN", "custom_cols": ["plan"]}, "PLAN", "index", "custom_cols"),
+        ({"path_cols": ["x", "x"]}, "x", "'path_cols' item 0", "'path_cols' item 1"),
+    ],
+)
+def test_conflicting_column_roles(config, name, first, second):
+    # Supplying distinct raw positions makes subindex="index" load successfully
+    # on master, then silently moves path_end before the first event.
+    with pytest.raises(SchemaConfigError) as exc:
+        Eventstream(make_df().assign(index=[10, 20], event_type="raw"), config)
+    message = str(exc.value)
+    assert "conflicts with" in message
+    assert repr(name) in message
+    assert first in message and second in message
+
+
+@pytest.mark.parametrize("label", ["", "EvEnT", "plan"])
+def test_inference_validates_retained_names_only(label):
+    df = make_df()
+    df.insert(len(df.columns), label, 0, allow_duplicates=True)
+    with pytest.raises(SchemaConfigError, match="custom_cols"):
+        Eventstream(df)
+    assert Eventstream(df, {"custom_cols": []}).schema.custom_cols == []
+
+
+@pytest.mark.parametrize(
+    "label, config", [("event", {}), ("plan", {"custom_cols": ["plan"]})]
+)
+def test_declared_column_must_be_unambiguous_in_the_frame(label, config):
+    df = make_df()
+    df.insert(len(df.columns), label, df[label], allow_duplicates=True)
+    with pytest.raises(
+        SchemaConfigError, match="Duplicate DataFrame column labels"
+    ) as exc:
+        Eventstream(df, config)
+    assert repr(label) in str(exc.value)
+
+
+def test_independent_renamed_roles_survive_markers_and_funnel():
+    df = make_df().rename(columns={"event": " action ", "timestamp": "when"})
+    df["pos"] = [1, 2]
+    df["rank"] = [1, 2]  # Equal values in distinct columns are valid.
+    config = dict(
+        event_col=np.str_(" action "),
+        timestamp_col="when",
+        index="pos",
+        subindex="rank",
+        event_type="kind",
+        path_cols=["user_id", "session_id"],
+    )
+    marked = Eventstream(df, config).add_start_end_events()
+    assert marked.df[" action "].tolist() == ["path_start", "a", "b", "path_end"]
+    assert marked.df["pos"].tolist() == [1, 1, 2, 2]
+    steps = marked.funnel_data(steps=["a", "b", "path_end"])["steps"]
+    assert [step["unique_paths"] for step in steps] == [1, 1, 1]
+
+
+def test_legacy_event_cols_names_the_same_role():
+    with pytest.warns(FutureWarning):
+        stream = Eventstream(make_df(), {"event_col": "event", "event_cols": ["event"]})
+    assert stream.schema.event_col == "event"
+
+
+def test_preprocessed_frame_rejects_conflicting_roles():
+    df = Eventstream(make_df()).df
+    with pytest.raises(SchemaConfigError, match="subindex"):
+        Eventstream(df, {"subindex": "index"}, preprocess=False)
+
+
+def test_legacy_alias_cannot_mask_an_invalid_scalar():
+    with pytest.raises(SchemaConfigError, match="event_col"):
+        EventstreamSchema.from_dict(
+            {"event_col": np.array(["event", "e"]), "event_cols": ["event"]}
+        )
+
+
+def test_ascii_identifier_comparison_preserves_distinct_unicode_names():
+    stream = Eventstream(make_df().assign(Ä=1, ä=2))
+    split = stream.split_sessions(timeout="30m", session_col="sid")
+    assert split.df["Ä"].tolist() == [1, 1]
+    assert split.df["ä"].tolist() == [2, 2]

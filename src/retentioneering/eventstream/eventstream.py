@@ -1,6 +1,6 @@
 import inspect
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import cached_property
 
 import pandas as pd
@@ -126,6 +126,18 @@ class Eventstream:
         },
     )
     def _post_init(self):
+        # A single role is still ambiguous if two retained input columns have
+        # its label: pandas df[name] then returns a DataFrame, not a Series.
+        if isinstance(self._df, pd.DataFrame) and not self._df.columns.is_unique:
+            labels = self._df.columns
+            repeated = labels[labels.duplicated()].unique()
+            if self.preprocess and self.schema.custom_cols is not None:
+                repeated = repeated[repeated.isin(self.schema.cols)]
+            if len(repeated):
+                raise SchemaConfigError(
+                    f"Duplicate DataFrame column labels: {repeated.tolist()!r}. "
+                    "Rename them, or exclude duplicated extras with custom_cols."
+                )
         if self.preprocess:
             self._preprocess()
         else:
@@ -134,14 +146,7 @@ class Eventstream:
         self._df = establish_order(self._df, self.schema, self._order)
 
         schema = self.schema
-        declared_cols = set(
-            schema.path_cols
-            + [schema.event_col]
-            + [schema.timestamp_col]
-            + schema.segment_cols
-            + [schema.event_type, schema.index, schema.subindex]
-        )
-
+        known_cols = set(schema.cols)
         if self.preprocess and schema.custom_cols is not None:
             # Explicit custom_cols (even []) is a strict declaration: anything
             # else not covered by the schema is dropped, not silently kept.
@@ -150,15 +155,11 @@ class Eventstream:
                 raise SchemaConfigError(
                     f"custom_cols column(s) not found in the DataFrame: {missing}"
                 )
-            allowed = declared_cols | set(schema.custom_cols)
-            self._df = self._df[[c for c in self._df.columns if c in allowed]]
+            self._df = self._df[[c for c in self._df.columns if c in known_cols]]
         else:
-            known_cols = declared_cols | set(schema.custom_cols or [])
             extra_cols = [c for c in self._df.columns if c not in known_cols]
-            # The inferred list bypasses EventstreamSchema's own validation, so
-            # a non-string frame label (e.g. an int column from a pivot) would
-            # only blow up later, blamed on a `custom_cols` the caller never
-            # set, when a processor or copy() rebuilds the schema.
+            # Give a frame-specific remedy for non-string labels before
+            # validating the complete inferred schema.
             non_str = [c for c in extra_cols if not isinstance(c, str)]
             if non_str:
                 raise SchemaConfigError(
@@ -167,7 +168,12 @@ class Eventstream:
                     "df.columns = df.columns.astype(str), or declare custom_cols "
                     "explicitly to drop them."
                 )
-            schema.custom_cols = (schema.custom_cols or []) + extra_cols
+            if extra_cols:
+                self.schema = replace(
+                    schema, custom_cols=(schema.custom_cols or []) + extra_cols
+                )
+            elif schema.custom_cols is None:
+                schema.custom_cols = []
 
     def _preprocess(self):
         if isinstance(self._df, str):

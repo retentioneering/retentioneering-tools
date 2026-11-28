@@ -89,6 +89,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   is rejected when the `Eventstream` is built instead of failing in the next
   processor call.
 
+- All schema column roles now require distinct, non-empty string names without
+  NUL characters. ASCII case-only differences conflict in DuckDB. Invalid scalar
+  names, duplicate declarations and ambiguous retained DataFrame labels raise
+  `SchemaConfigError` at construction. Callers catching `ValueError` for an empty
+  `event_col` or duplicate declarations should catch `SchemaConfigError`.
+
 - The bundled ecom dataset (`rete.datasets.load_ecom`) no longer reorders events
   within a session. Each event's timestamp was `base + gap * index` with a fresh
   random `gap` per event, so a later event could get an earlier timestamp; 205 of
